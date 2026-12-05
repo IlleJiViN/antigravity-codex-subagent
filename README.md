@@ -3,23 +3,25 @@
 [![CI](https://github.com/IlleJiViN/antigravity-codex-subagent/actions/workflows/ci.yml/badge.svg)](https://github.com/IlleJiViN/antigravity-codex-subagent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Use your locally authenticated OpenAI Codex CLI (`codex`) as a guarded worker subagent orchestrated by Google Antigravity (`agy` CLI, Antigravity IDE, or Antigravity 2.0). Antigravity remains the orchestrator — partitioning work, fanning out parallel workers (`invoke_subagent`, `run_workflow`, `/swarm`), verifying diffs/tests, and synthesizing the final answer.
+Use your locally authenticated OpenAI Codex CLI (`codex`) as a guarded worker subagent orchestrated by Google Antigravity (`agy` CLI, Antigravity IDE, or Antigravity 2.0). Antigravity remains the orchestrator — partitioning work, fanning out parallel workers (`invoke_subagent`, `run_workflow`, `/swarm`), evaluating disposable worktree trials, verifying diffs/tests, and synthesizing the final answer.
 
 This project is the architectural inverse of [codex-antigravity-subagent](https://github.com/IlleJiViN/codex-antigravity-subagent).
 
 > [!IMPORTANT]
-> This is an independent community project. It is not affiliated with or endorsed by Google, Antigravity, or OpenAI.
+> This is an independent community project. It is not affiliated with, endorsed by, or sponsored by Google, Antigravity, or OpenAI.
 
 ## What it adds
 
 - **MCP tools (`mcp_config.json`)**:
   - `codex_check`: verifies that `codex` is installed and authenticated.
-  - `codex_delegate`: runs one bounded task via `codex exec` (defaults to `read-only`; supports `workspace-write` and `--worktree` isolation).
-  - `codex_resume`: continues an existing Codex thread by `sessionId` (`threadId`) via `codex exec resume` while clamping `sandbox_mode`.
+  - `codex_delegate`: runs one bounded task via `codex exec` (defaults to `read-only`; supports `workspace-write`, `--worktree`, and `outputSchema`).
+  - `codex_resume`: continues an existing Codex thread by `sessionId` (`threadId`) via `codex exec resume` while clamping `sandbox_mode` (supports `outputSchema`).
   - `codex_review`: runs a read-only `codex exec review` against uncommitted changes, a base branch, a commit SHA, or custom prompt instructions.
+  - `codex_fork_eval`: creates a **disposable detached Git worktree** (optionally forking an existing `sessionId` via `codex exec fork` and snapshotting tracked uncommitted changes via `includeUncommitted`), runs Codex with a default structured judgment schema, captures `changedFiles` / `diffStat` / unified `diff` for Antigravity evaluation, and **automatically deletes the temporary worktree** (`cleanup: true` default).
+  - `codex_cleanup_worktree`: removes one or all worktrees retained when `codex_fork_eval` is called with `cleanup: false`.
 - **Custom Subagent (`agents/codex-worker.md`)**: `codex-worker` with `inheritMcp: true` for parallel fan-out via Antigravity's `invoke_subagent` or `run_workflow`.
-- **Skill & Fallback Runner (`skills/delegate-to-codex/`)**: teaches Antigravity when and how to orchestrate Codex safely, plus a zero-dependency `scripts/codex-delegate.mjs` fallback CLI runner.
-- **Always-on Safety Rule (`rules/AGENTS.md`)**: enforces `read-only` defaults, explicit authorization for writes, independent verification, and anti-recursion.
+- **Skill & Fallback Runner (`skills/delegate-to-codex/`)**: teaches Antigravity the Evaluator Rubric (`APPROVE` / `REVISE` / `REJECT`), Fork-Evaluate-Discard workflow, and provides the zero-dependency `scripts/codex-delegate.mjs` fallback CLI runner.
+- **Always-on Safety Rule (`rules/AGENTS.md`)**: enforces `read-only` defaults, disposable worktree evaluation for speculative edits, revision caps, bounded user-initiated usage, and anti-recursion.
 
 ## Requirements
 
@@ -61,6 +63,12 @@ Antigravity automatically discovers plugins under `~/.gemini/config/plugins/`. S
 Use delegate-to-codex to ask Codex for a read-only second opinion on the race condition in src/worker.ts.
 ```
 
+### Ephemeral Fork-Evaluate-Discard trial
+
+```text
+Use codex_fork_eval to have Codex implement and test a candidate fix in an isolated temporary worktree, return its structured judgment and diff for your evaluation, and discard the worktree afterward.
+```
+
 ### Code review
 
 ```text
@@ -73,23 +81,22 @@ Use codex_review to inspect uncommitted changes in this repository and report bu
 Spawn codex-worker subagents in parallel across auth/, billing/, and worker/ (or run a run_workflow fan-out) to audit each module independently, then verify and summarize the findings.
 ```
 
-For parallel edits, instruct Antigravity to pass `worktree: true` (inside a Git repository) or assign strictly disjoint files.
-
-## Sandbox & Security Model
+## Sandbox, Security & Provider ToS Compliance
 
 Even if your `~/.codex/config.toml` specifies permissive defaults (for example `sandbox_mode = "danger-full-access"`), this plugin explicitly clamps every delegated call downward:
 
-| Tool | Default sandbox | Allowed sandboxes | Can modify files? |
+| Tool | Default sandbox | Allowed sandboxes | Main repo modified? |
 | --- | --- | --- | --- |
-| `codex_delegate` | `read-only` | `read-only`, `workspace-write` | Only in `workspace-write` |
-| `codex_resume` | `read-only` | `read-only`, `workspace-write` | Only in `workspace-write` |
+| `codex_delegate` | `read-only` | `read-only`, `workspace-write` | Only in `workspace-write` (unless `worktree: true`) |
+| `codex_resume` | `read-only` | `read-only`, `workspace-write` | Only in `workspace-write` (unless `worktree: true`) |
 | `codex_review` | `read-only` | `read-only` (locked) | No |
+| `codex_fork_eval` | `workspace-write` (in temp worktree) | `read-only`, `workspace-write` | **No** (runs in disposable detached worktree) |
 
-- Prompts are passed over `stdin` (`-`) rather than command-line interpolation.
-- Dangerous bypass flags (`--dangerously-bypass-approvals-and-sandbox`, `--dangerously-bypass-hook-trust`, `danger-full-access`) and arbitrary `-c` overrides are never exposed.
-- Executions have a finite timeout (default `900s`, max `1800s`) and cap stdout/stderr at `2 MiB` each.
+- **Official CLIs & no credential proxying**: Spawns unmodified `codex` locally under your existing login; never reads, stores, or proxies OpenAI or Google OAuth tokens.
+- **Bounded, user-initiated invocations**: Concurrent Codex runs are capped in-process (`CODEX_SUBAGENT_MAX_CONCURRENCY`, default `3`, range `1..6`) and active managed worktrees are capped at `4`. Do not use this plugin for unattended task farms or high-volume autonomous loops against consumer subscriptions; use official API billing for heavy automated pipelines.
+- **Hardened CLI arguments**: Prompts travel over `stdin` (`-`), dangerous bypass flags (`--dangerously-bypass-approvals-and-sandbox`, `--dangerously-bypass-hook-trust`, `--trust`, `danger-full-access`) and arbitrary `-c` overrides are never exposed, timeouts are finite (`900s` default, `1800s` max), stdout/stderr are capped at `2 MiB` each, and captured diffs are capped at `256 KiB`.
 
-See [SECURITY.md](SECURITY.md) for details.
+See [SECURITY.md](SECURITY.md), [TERMS.md](TERMS.md), and [PRIVACY.md](PRIVACY.md) for full details.
 
 ## Development
 
@@ -103,4 +110,4 @@ npm run test:protocol
 npm test
 ```
 
-`npm test` performs an end-to-end stdio MCP round trip invoking your locally authenticated `codex` CLI in `read-only` mode (`codex_check`, `codex_delegate`, and `codex_resume`). CI runs `npm run check`, `npm run test:unit`, and `npm run test:protocol` without requiring Codex credentials.
+`npm test` performs an end-to-end stdio MCP round trip invoking your locally authenticated `codex` CLI (`codex_check`, `codex_delegate`, `codex_resume`, and `codex_fork_eval`). CI runs `npm run check`, `npm run test:unit`, and `npm run test:protocol` without requiring Codex credentials.

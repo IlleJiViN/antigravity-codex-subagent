@@ -1,15 +1,29 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
 import {
+  acquireRunSlot,
   buildDelegateArgs,
+  buildForkArgs,
   buildResumeArgs,
   buildReviewArgs,
   formatToolOutput,
   parseCodexJsonl,
   runProcess,
+  tryParseJsonObject,
 } from './.build/codex.js';
 import { isSafeFlagValue } from './.build/validation.js';
+import {
+  captureWorktreeChanges,
+  createForkWorktree,
+  getActiveWorktree,
+  removeForkWorktree,
+} from './.build/worktree.js';
 
 test('isSafeFlagValue rejects leading dashes and control characters', () => {
   assert.equal(isSafeFlagValue('gpt-6.2-sol'), true);
@@ -21,13 +35,14 @@ test('isSafeFlagValue rejects leading dashes and control characters', () => {
   assert.equal(isSafeFlagValue(''), false);
 });
 
-test('buildDelegateArgs uses read-only defaults and stdin prompt marker', () => {
+test('buildDelegateArgs uses read-only defaults, outputSchemaPath, and stdin marker', () => {
   const args = buildDelegateArgs({
     cwd: '/tmp/ws',
     sandbox: 'read-only',
     worktree: false,
     ephemeral: false,
     skipGitRepoCheck: true,
+    outputSchemaPath: '/tmp/schema.json',
   });
   assert.deepEqual(args, [
     'exec',
@@ -39,6 +54,8 @@ test('buildDelegateArgs uses read-only defaults and stdin prompt marker', () => 
     '-C',
     '/tmp/ws',
     '--skip-git-repo-check',
+    '--output-schema',
+    '/tmp/schema.json',
     '-',
   ]);
 });
@@ -77,13 +94,14 @@ test('buildDelegateArgs rejects addDirs unless workspace-write and handles workt
   assert.ok(args.includes('-i'));
 });
 
-test('buildResumeArgs clamps sandbox_mode and omits unsupported flags', () => {
+test('buildResumeArgs clamps sandbox_mode, supports outputSchemaPath, and omits unsupported flags', () => {
   const args = buildResumeArgs({
     sessionId: '01a245e0-2eca-7083-b9b5-97b7219b89f1',
     sandbox: 'read-only',
     worktree: false,
     ephemeral: true,
     skipGitRepoCheck: true,
+    outputSchemaPath: '/tmp/schema.json',
     model: 'gpt-6.2-sol',
     reasoningEffort: 'medium',
   });
@@ -95,6 +113,8 @@ test('buildResumeArgs clamps sandbox_mode and omits unsupported flags', () => {
     '--json',
     '--skip-git-repo-check',
     '--ephemeral',
+    '--output-schema',
+    '/tmp/schema.json',
     '-m',
     'gpt-6.2-sol',
     '-c',
@@ -114,6 +134,47 @@ test('buildResumeArgs clamps sandbox_mode and omits unsupported flags', () => {
         worktree: false,
         ephemeral: false,
         skipGitRepoCheck: true,
+      }),
+    /Invalid sessionId/,
+  );
+});
+
+test('buildForkArgs clamps sandbox_mode, includes --output-schema, and validates sessionId', () => {
+  const args = buildForkArgs({
+    sessionId: '01a245e0-2eca-7083-b9b5-97b7219b89f1',
+    sandbox: 'workspace-write',
+    ephemeral: true,
+    skipGitRepoCheck: false,
+    outputSchemaPath: '/tmp/judgment.json',
+    model: 'gpt-6.2-sol',
+    reasoningEffort: 'high',
+  });
+  assert.deepEqual(args, [
+    'exec',
+    'fork',
+    '-c',
+    'sandbox_mode="workspace-write"',
+    '--json',
+    '--ephemeral',
+    '--output-schema',
+    '/tmp/judgment.json',
+    '-m',
+    'gpt-6.2-sol',
+    '-c',
+    'model_reasoning_effort="high"',
+    '01a245e0-2eca-7083-b9b5-97b7219b89f1',
+    '-',
+  ]);
+  assert.equal(args.includes('-C'), false);
+  assert.equal(args.includes('--sandbox'), false);
+
+  assert.throws(
+    () =>
+      buildForkArgs({
+        sessionId: '-bad',
+        sandbox: 'read-only',
+        ephemeral: true,
+        skipGitRepoCheck: false,
       }),
     /Invalid sessionId/,
   );
@@ -157,20 +218,20 @@ test('buildReviewArgs enforces target mutual exclusion and locks read-only', () 
   );
 });
 
-test('parseCodexJsonl extracts threadId, agent_message, warnings, and usage despite noise', () => {
+test('parseCodexJsonl and tryParseJsonObject parse events and structured JSON', () => {
   const sample = [
     '2026-12-05T11:03:32Z ERROR codex_api: websocket failed',
     '{"type":"thread.started","thread_id":"01a245df-9850-7e21-a353-d4ec62652299"}',
     '{"type":"turn.started"}',
     '{"type":"error","message":"Reconnecting... 2/5"}',
     '{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Falling back from WebSockets to HTTPS transport."}}',
-    '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"CODEX_PROBE_OK"}}',
+    '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"{\\"status\\":\\"ready_for_review\\",\\"summary\\":\\"ok\\"}"}}',
     '{"type":"turn.completed","usage":{"input_tokens":31751,"cached_input_tokens":7296,"output_tokens":9}}',
   ].join('\n');
 
   const parsed = parseCodexJsonl(sample);
   assert.equal(parsed.threadId, '01a245df-9850-7e21-a353-d4ec62652299');
-  assert.equal(parsed.finalMessage, 'CODEX_PROBE_OK');
+  assert.deepEqual(tryParseJsonObject(parsed.finalMessage), { status: 'ready_for_review', summary: 'ok' });
   assert.equal(parsed.warnings.length, 2);
   assert.equal(parsed.usage?.output_tokens, 9);
   assert.equal(parsed.parsedEventCount, 6);
@@ -178,12 +239,66 @@ test('parseCodexJsonl extracts threadId, agent_message, warnings, and usage desp
   const formatted = formatToolOutput(
     { exitCode: 0, stdout: sample, stderr: '', timedOut: false, truncated: false },
     parsed,
-    { action: 'delegate', sandbox: 'read-only', cwd: '/tmp', worktree: false, timeoutSeconds: 60 },
+    { action: 'fork_eval', sandbox: 'workspace-write', cwd: '/tmp', worktree: true, timeoutSeconds: 60 },
     'text',
   );
   assert.equal(formatted.isError, false);
-  assert.match(formatted.text, /^CODEX_PROBE_OK/);
+  assert.match(formatted.text, /action=fork_eval/);
   assert.match(formatted.text, /thread_id=01a245df-9850-7e21-a353-d4ec62652299/);
+});
+
+test('acquireRunSlot enforces concurrency cap and releases cleanly', () => {
+  const release1 = acquireRunSlot(2);
+  const release2 = acquireRunSlot(2);
+  assert.throws(() => acquireRunSlot(2), /Concurrent Codex worker limit reached/);
+  release1();
+  release1(); // idempotent release
+  const release3 = acquireRunSlot(2);
+  release2();
+  release3();
+});
+
+test('managed fork worktree creates isolated baseline, captures tracked+untracked diffs, and deletes cleanly', async () => {
+  const repoDir = await mkdtemp(path.join(os.tmpdir(), 'codex-wt-test-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+    await writeFile(path.join(repoDir, 'app.txt'), 'line1\n', 'utf8');
+    execFileSync('git', ['add', 'app.txt'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir });
+
+    // Local uncommitted change in main repo
+    await writeFile(path.join(repoDir, 'app.txt'), 'line1\nlocal-uncommitted\n', 'utf8');
+
+    const wt = await createForkWorktree(repoDir, { includeUncommitted: true });
+    assert.equal(wt.appliedUncommitted, true);
+    assert.ok(getActiveWorktree(wt.worktreeId));
+
+    // Modify tracked file and create an untracked file inside disposable worktree
+    await writeFile(path.join(wt.worktreePath, 'app.txt'), 'line1\nlocal-uncommitted\nfork-change\n', 'utf8');
+    await writeFile(path.join(wt.worktreePath, 'new-file.txt'), 'brand new\n', 'utf8');
+
+    const captured = await captureWorktreeChanges(wt.worktreePath, wt.baselineSha);
+    assert.deepEqual(captured.changedFiles.sort(), ['app.txt', 'new-file.txt']);
+    assert.deepEqual(captured.untrackedFiles, ['new-file.txt']);
+    assert.match(captured.diff, /\+fork-change/);
+    assert.doesNotMatch(captured.diff, /\+local-uncommitted/); // baseline isolated!
+    assert.match(captured.diff, /\+brand new/);
+
+    const wtPath = wt.worktreePath;
+    const removed = await removeForkWorktree(wt.worktreeId);
+    assert.equal(removed.removed, true);
+    assert.equal(getActiveWorktree(wt.worktreeId), undefined);
+    assert.equal(existsSync(wtPath), false);
+
+    // Main repo remains completely untouched
+    const mainContent = await readFile(path.join(repoDir, 'app.txt'), 'utf8');
+    assert.equal(mainContent, 'line1\nlocal-uncommitted\n');
+    assert.equal(existsSync(path.join(repoDir, 'new-file.txt')), false);
+  } finally {
+    await rm(repoDir, { recursive: true, force: true });
+  }
 });
 
 test('runProcess handles stdin piping, truncation, and timeouts', async () => {

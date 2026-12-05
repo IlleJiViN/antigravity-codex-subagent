@@ -51,6 +51,8 @@ cp "${REPO_ROOT}/mcp_config.json" "${DEST}/mcp_config.json"
 cp "${REPO_ROOT}/README.md" "${DEST}/README.md"
 cp "${REPO_ROOT}/LICENSE" "${DEST}/LICENSE"
 cp "${REPO_ROOT}/SECURITY.md" "${DEST}/SECURITY.md"
+cp "${REPO_ROOT}/TERMS.md" "${DEST}/TERMS.md"
+cp "${REPO_ROOT}/PRIVACY.md" "${DEST}/PRIVACY.md"
 cp "${BUNDLE}" "${DEST}/mcp/dist/server.cjs"
 
 cp -R "${REPO_ROOT}/assets" "${DEST}/assets"

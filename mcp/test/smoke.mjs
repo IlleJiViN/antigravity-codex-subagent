@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -16,14 +17,21 @@ const transport = new StdioClientTransport({
   command: process.execPath,
   args: [serverPath],
 });
-const client = new Client({ name: 'codex-mcp-smoke-test', version: '0.1.0' });
+const client = new Client({ name: 'codex-mcp-smoke-test', version: '0.2.0' });
 
 try {
   await client.connect(transport);
   const tools = await client.listTools();
   assert.deepEqual(
     tools.tools.map((tool) => tool.name).sort(),
-    ['codex_check', 'codex_delegate', 'codex_resume', 'codex_review'],
+    [
+      'codex_check',
+      'codex_cleanup_worktree',
+      'codex_delegate',
+      'codex_fork_eval',
+      'codex_resume',
+      'codex_review',
+    ],
   );
 
   // Protocol-level validation: codex_review rejects conflicting targets cleanly.
@@ -36,6 +44,15 @@ try {
     },
   });
   assert.equal(badReview.isError, true);
+
+  // Protocol-level validation: codex_cleanup_worktree rejects unknown worktreeId cleanly.
+  const badCleanup = await client.callTool({
+    name: 'codex_cleanup_worktree',
+    arguments: {
+      worktreeId: 'wt-does-not-exist',
+    },
+  });
+  assert.equal(badCleanup.isError, true);
 
   if (!protocolOnly) {
     const check = await client.callTool({ name: 'codex_check', arguments: {} });
@@ -71,6 +88,38 @@ try {
     });
     assert.notEqual(resumed.isError, true);
     assert.match(resumed.content[0].text, /CODEX_RESUME_OK/);
+
+    const worktreeListBefore = execFileSync('git', ['worktree', 'list', '--porcelain'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    });
+
+    const forkEval = await client.callTool({
+      name: 'codex_fork_eval',
+      arguments: {
+        prompt:
+          'Do not run commands or modify any files. Return a JSON judgment with status "ready_for_review", confidence "high", summary "FORK_EVAL_OK", rationale "smoke check", empty verification array, and empty risks array.',
+        cwd: repoRoot,
+        sandbox: 'read-only',
+        cleanup: true,
+        structuredJudgment: true,
+        ephemeral: true,
+        timeoutSeconds: 120,
+      },
+    });
+    assert.notEqual(forkEval.isError, true);
+    assert.equal(forkEval.structuredContent?.cleanedUp, true);
+    assert.ok(
+      ['ready_for_review', 'needs_decision', 'blocked'].includes(
+        forkEval.structuredContent?.judgment?.status,
+      ),
+    );
+
+    const worktreeListAfter = execFileSync('git', ['worktree', 'list', '--porcelain'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    });
+    assert.equal(worktreeListAfter, worktreeListBefore);
   }
 
   console.error('Codex MCP smoke test passed');

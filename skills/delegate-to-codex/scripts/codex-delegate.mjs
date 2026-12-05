@@ -6,7 +6,7 @@ import { constants } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const MAX_PROMPT_CHARS = 100_000;
 const VALID_ACTIONS = ['delegate', 'resume', 'review'];

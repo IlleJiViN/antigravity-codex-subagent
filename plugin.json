@@ -1,7 +1,7 @@
 {
   "name": "codex-subagent",
   "displayName": "Codex Subagent",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Orchestrate the local OpenAI Codex CLI as a guarded Antigravity worker through MCP tools, a custom subagent, and a workflow skill.",
   "logo": "assets/logo.svg",
   "author": {

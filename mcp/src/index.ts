@@ -2,24 +2,39 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 
 import {
+  acquireRunSlot,
   buildDelegateArgs,
+  buildForkArgs,
   buildResumeArgs,
   buildReviewArgs,
   findCodex,
   formatToolOutput,
   parseCodexJsonl,
   runProcess,
+  tryParseJsonObject,
 } from './codex.js';
 import {
+  DEFAULT_JUDGMENT_SCHEMA,
   VERSION,
   assertExistingDirectory,
   assertReadableFile,
   codexCheckInputSchema,
+  codexCleanupWorktreeInputSchema,
   codexDelegateInputSchema,
+  codexForkEvalInputSchema,
   codexResumeInputSchema,
   codexReviewInputSchema,
   isInsideGitRepo,
+  writeTempOutputSchema,
 } from './validation.js';
+import {
+  captureWorktreeChanges,
+  createForkWorktree,
+  getActiveWorktree,
+  listActiveWorktrees,
+  removeAllForkWorktrees,
+  removeForkWorktree,
+} from './worktree.js';
 
 function errorResult(message: string, structuredContent?: Record<string, unknown>) {
   return {
@@ -34,7 +49,7 @@ export function createServer(): McpServer {
     { name: 'codex-subagent-mcp', version: VERSION },
     {
       instructions:
-        'Use codex_check before first delegation. Default codex_delegate and codex_resume to read-only sandbox; use workspace-write only when explicitly authorized. Use codex_review for read-only diff/commit reviews. Independently verify Codex outputs and workspace changes.',
+        'Use codex_check before first delegation. Default codex_delegate and codex_resume to read-only sandbox; use workspace-write only when explicitly authorized. Use codex_fork_eval for isolated trial patches and evaluation inside disposable Git worktrees (cleaned up automatically by default, or manually via codex_cleanup_worktree). Use codex_review for read-only diff/commit reviews. Keep delegations bounded, user-initiated, and independently verified.',
     },
   );
 
@@ -120,6 +135,9 @@ export function createServer(): McpServer {
         return errorResult('Codex CLI was not found. Run codex_check for installation guidance.');
       }
 
+      let releaseSlot: (() => void) | undefined;
+      let schemaHandle: { filePath: string; cleanup: () => Promise<void> } | undefined;
+
       try {
         const resolvedCwd = await assertExistingDirectory(input.cwd, 'Workspace');
         if (input.worktree && !(await isInsideGitRepo(resolvedCwd))) {
@@ -133,12 +151,18 @@ export function createServer(): McpServer {
           ? await Promise.all(input.images.map((img) => assertReadableFile(img, 'Image')))
           : undefined;
 
+        releaseSlot = acquireRunSlot();
+        if (input.outputSchema) {
+          schemaHandle = await writeTempOutputSchema(input.outputSchema);
+        }
+
         const args = buildDelegateArgs({
           cwd: resolvedCwd,
           sandbox: input.sandbox,
           worktree: input.worktree,
           ephemeral: input.ephemeral,
           skipGitRepoCheck: input.skipGitRepoCheck,
+          outputSchemaPath: schemaHandle?.filePath,
           model: input.model,
           reasoningEffort: input.reasoningEffort,
           profile: input.profile,
@@ -166,6 +190,8 @@ export function createServer(): McpServer {
           input.outputFormat,
         );
 
+        const structuredResponse = input.outputSchema ? tryParseJsonObject(parsed.finalMessage) : undefined;
+
         return {
           content: [{ type: 'text', text: formatted.text }],
           structuredContent: {
@@ -177,6 +203,7 @@ export function createServer(): McpServer {
             worktree: input.worktree,
             threadId: parsed.threadId ?? null,
             worktreePath: parsed.worktreePath ?? null,
+            structuredResponse: structuredResponse ?? null,
             usage: parsed.usage ?? null,
             warnings: parsed.warnings,
           },
@@ -186,6 +213,9 @@ export function createServer(): McpServer {
         return errorResult(
           `Codex delegation failed: ${error instanceof Error ? error.message : String(error)}`,
         );
+      } finally {
+        await schemaHandle?.cleanup();
+        releaseSlot?.();
       }
     },
   );
@@ -210,6 +240,9 @@ export function createServer(): McpServer {
         return errorResult('Codex CLI was not found. Run codex_check for installation guidance.');
       }
 
+      let releaseSlot: (() => void) | undefined;
+      let schemaHandle: { filePath: string; cleanup: () => Promise<void> } | undefined;
+
       try {
         const resolvedCwd = await assertExistingDirectory(input.cwd, 'Workspace');
         if (input.worktree && !(await isInsideGitRepo(resolvedCwd))) {
@@ -220,12 +253,18 @@ export function createServer(): McpServer {
           ? await Promise.all(input.images.map((img) => assertReadableFile(img, 'Image')))
           : undefined;
 
+        releaseSlot = acquireRunSlot();
+        if (input.outputSchema) {
+          schemaHandle = await writeTempOutputSchema(input.outputSchema);
+        }
+
         const args = buildResumeArgs({
           sessionId: input.sessionId,
           sandbox: input.sandbox,
           worktree: input.worktree,
           ephemeral: input.ephemeral,
           skipGitRepoCheck: input.skipGitRepoCheck,
+          outputSchemaPath: schemaHandle?.filePath,
           model: input.model,
           reasoningEffort: input.reasoningEffort,
           images: resolvedImages,
@@ -251,6 +290,8 @@ export function createServer(): McpServer {
           input.outputFormat,
         );
 
+        const structuredResponse = input.outputSchema ? tryParseJsonObject(parsed.finalMessage) : undefined;
+
         return {
           content: [{ type: 'text', text: formatted.text }],
           structuredContent: {
@@ -262,6 +303,7 @@ export function createServer(): McpServer {
             worktree: input.worktree,
             threadId: parsed.threadId ?? input.sessionId,
             worktreePath: parsed.worktreePath ?? null,
+            structuredResponse: structuredResponse ?? null,
             usage: parsed.usage ?? null,
             warnings: parsed.warnings,
           },
@@ -271,6 +313,9 @@ export function createServer(): McpServer {
         return errorResult(
           `Codex resume failed: ${error instanceof Error ? error.message : String(error)}`,
         );
+      } finally {
+        await schemaHandle?.cleanup();
+        releaseSlot?.();
       }
     },
   );
@@ -295,6 +340,8 @@ export function createServer(): McpServer {
         return errorResult('Codex CLI was not found. Run codex_check for installation guidance.');
       }
 
+      let releaseSlot: (() => void) | undefined;
+
       try {
         const resolvedCwd = await assertExistingDirectory(input.cwd, 'Workspace');
         if (!input.skipGitRepoCheck && !(await isInsideGitRepo(resolvedCwd))) {
@@ -314,6 +361,8 @@ export function createServer(): McpServer {
           model: input.model,
           reasoningEffort: input.reasoningEffort,
         });
+
+        releaseSlot = acquireRunSlot();
 
         const result = await runProcess(executable, args, {
           cwd: resolvedCwd,
@@ -352,6 +401,245 @@ export function createServer(): McpServer {
       } catch (error) {
         return errorResult(
           `Codex review failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      } finally {
+        releaseSlot?.();
+      }
+    },
+  );
+
+  server.registerTool(
+    'codex_fork_eval',
+    {
+      title: 'Fork, Evaluate, and Discard Worktree',
+      description:
+        'Create a disposable detached Git worktree, run Codex (optionally forking a sessionId and/or capturing structured judgment), extract diff/status for Antigravity evaluation, and automatically delete the temporary worktree (unless cleanup=false).',
+      inputSchema: codexForkEvalInputSchema,
+      annotations: {
+        readOnlyHint: true,
+        openWorldHint: true,
+        destructiveHint: false,
+        idempotentHint: false,
+      },
+    },
+    async (input) => {
+      const executable = await findCodex();
+      if (!executable) {
+        return errorResult('Codex CLI was not found. Run codex_check for installation guidance.');
+      }
+
+      if (input.sessionId && input.profile) {
+        return errorResult('profile is not supported when sessionId is provided (codex exec fork does not accept -p/--profile).');
+      }
+
+      let releaseSlot: (() => void) | undefined;
+      let schemaHandle: { filePath: string; cleanup: () => Promise<void> } | undefined;
+      let worktree: Awaited<ReturnType<typeof createForkWorktree>> | undefined;
+
+      try {
+        const resolvedCwd = await assertExistingDirectory(input.cwd, 'Workspace');
+        if (!(await isInsideGitRepo(resolvedCwd))) {
+          return errorResult(`codex_fork_eval requires a Git repository, but none was found at or above: ${resolvedCwd}`);
+        }
+
+        const resolvedImages = input.images
+          ? await Promise.all(input.images.map((img) => assertReadableFile(img, 'Image')))
+          : undefined;
+
+        releaseSlot = acquireRunSlot();
+
+        const effectiveSchema = input.outputSchema ?? (input.structuredJudgment ? DEFAULT_JUDGMENT_SCHEMA : undefined);
+        if (effectiveSchema) {
+          schemaHandle = await writeTempOutputSchema(effectiveSchema);
+        }
+
+        worktree = await createForkWorktree(resolvedCwd, {
+          includeUncommitted: input.includeUncommitted,
+        });
+
+        const args = input.sessionId
+          ? buildForkArgs({
+              sessionId: input.sessionId,
+              sandbox: input.sandbox,
+              ephemeral: input.ephemeral,
+              skipGitRepoCheck: false,
+              outputSchemaPath: schemaHandle?.filePath,
+              model: input.model,
+              reasoningEffort: input.reasoningEffort,
+              images: resolvedImages,
+            })
+          : buildDelegateArgs({
+              cwd: worktree.worktreePath,
+              sandbox: input.sandbox,
+              worktree: false,
+              ephemeral: input.ephemeral,
+              skipGitRepoCheck: false,
+              outputSchemaPath: schemaHandle?.filePath,
+              model: input.model,
+              reasoningEffort: input.reasoningEffort,
+              profile: input.profile,
+              images: resolvedImages,
+            });
+
+        const result = await runProcess(executable, args, {
+          cwd: worktree.worktreePath,
+          timeoutMs: input.timeoutSeconds * 1000,
+          stdinText: input.prompt,
+        });
+
+        const parsed = parseCodexJsonl(result.stdout);
+        const captured = await captureWorktreeChanges(worktree.worktreePath, worktree.baselineSha);
+        const judgment = effectiveSchema ? tryParseJsonObject(parsed.finalMessage) : undefined;
+
+        let cleanedUp = false;
+        let cleanupWarning: string | undefined;
+        if (input.cleanup) {
+          try {
+            await removeForkWorktree(worktree.worktreeId);
+            cleanedUp = true;
+          } catch (cleanupErr) {
+            cleanupWarning = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+          }
+        }
+
+        const formatted = formatToolOutput(
+          result,
+          parsed,
+          {
+            action: 'fork_eval',
+            sandbox: input.sandbox,
+            cwd: worktree.worktreePath,
+            worktree: true,
+            timeoutSeconds: input.timeoutSeconds,
+          },
+          input.outputFormat,
+        );
+
+        let textOut = formatted.text;
+        if (input.outputFormat === 'text') {
+          const evalSections: string[] = [formatted.text];
+          if (captured.changedFiles.length > 0) {
+            evalSections.push(`Changed files (${captured.changedFiles.length}):\n${captured.changedFiles.map((f) => `- ${f}`).join('\n')}`);
+          } else {
+            evalSections.push('Changed files: (none)');
+          }
+          if (captured.diffStat) {
+            evalSections.push(`Diff stat:\n${captured.diffStat}`);
+          }
+          if (captured.diff) {
+            evalSections.push(
+              `Diff${captured.diffTruncated ? ' [truncated at 256 KiB]' : ''}:\n\`\`\`diff\n${captured.diff}\n\`\`\``,
+            );
+          }
+          evalSections.push(
+            cleanedUp
+              ? `Worktree status: cleaned up (${worktree.worktreeId})`
+              : `Worktree status: retained for manual evaluation (worktreeId=${worktree.worktreeId}, path=${worktree.worktreePath})`,
+          );
+          if (cleanupWarning) {
+            evalSections.push(`Cleanup warning: ${cleanupWarning}`);
+          }
+          textOut = evalSections.join('\n\n');
+        }
+
+        return {
+          content: [{ type: 'text', text: textOut }],
+          structuredContent: {
+            exitCode: result.exitCode,
+            timedOut: result.timedOut,
+            truncated: result.truncated,
+            sandbox: input.sandbox,
+            repoRoot: worktree.repoRoot,
+            worktreeId: worktree.worktreeId,
+            worktreePath: cleanedUp ? null : worktree.worktreePath,
+            appliedUncommitted: worktree.appliedUncommitted,
+            cleanedUp,
+            threadId: parsed.threadId ?? null,
+            judgment: judgment ?? null,
+            changedFiles: captured.changedFiles,
+            untrackedFiles: captured.untrackedFiles,
+            diffStat: captured.diffStat,
+            diff: captured.diff,
+            diffTruncated: captured.diffTruncated,
+            usage: parsed.usage ?? null,
+            warnings: cleanupWarning ? [...parsed.warnings, cleanupWarning] : parsed.warnings,
+          },
+          isError: formatted.isError,
+        };
+      } catch (error) {
+        if (worktree && input.cleanup) {
+          await removeForkWorktree(worktree.worktreeId).catch(() => {});
+        }
+        return errorResult(
+          `Codex fork_eval failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      } finally {
+        await schemaHandle?.cleanup();
+        releaseSlot?.();
+      }
+    },
+  );
+
+  server.registerTool(
+    'codex_cleanup_worktree',
+    {
+      title: 'Clean Up Managed Fork Worktree',
+      description: 'Remove one or all disposable Git worktrees previously retained by `codex_fork_eval` with cleanup=false.',
+      inputSchema: codexCleanupWorktreeInputSchema,
+      annotations: {
+        readOnlyHint: false,
+        openWorldHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+      },
+    },
+    async (input) => {
+      try {
+        if (input.all) {
+          const removedIds = await removeAllForkWorktrees();
+          return {
+            content: [
+              {
+                type: 'text',
+                text: removedIds.length
+                  ? `Removed ${removedIds.length} managed worktree(s): ${removedIds.join(', ')}`
+                  : 'No active managed fork worktrees to clean up.',
+              },
+            ],
+            structuredContent: {
+              removedIds,
+              remainingCount: listActiveWorktrees().length,
+            },
+          };
+        }
+
+        if (!input.worktreeId) {
+          return errorResult('Provide worktreeId or set all=true.');
+        }
+
+        const existing = getActiveWorktree(input.worktreeId);
+        if (!existing) {
+          return errorResult(`Unknown or already cleaned-up worktreeId: ${input.worktreeId}`);
+        }
+
+        const res = await removeForkWorktree(input.worktreeId);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: res.removed
+                ? `Removed managed fork worktree ${input.worktreeId} (${res.worktreePath ?? ''}).`
+                : `Worktree ${input.worktreeId} was not active.`,
+            },
+          ],
+          structuredContent: {
+            removedIds: res.removed ? [input.worktreeId] : [],
+            remainingCount: listActiveWorktrees().length,
+          },
+        };
+      } catch (error) {
+        return errorResult(
+          `Failed to clean up worktree: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
     },

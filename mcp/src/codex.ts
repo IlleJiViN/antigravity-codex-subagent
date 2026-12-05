@@ -42,12 +42,40 @@ export type ParsedCodexJsonl = {
 };
 
 export type ToolRunMeta = {
-  action: 'delegate' | 'resume' | 'review';
+  action: 'delegate' | 'resume' | 'review' | 'fork_eval';
   sandbox: SandboxMode;
   cwd: string;
   worktree: boolean;
   timeoutSeconds: number;
 };
+
+let activeRuns = 0;
+
+export function getMaxConcurrentRuns(): number {
+  const raw = Number(process.env.CODEX_SUBAGENT_MAX_CONCURRENCY ?? 3);
+  if (!Number.isInteger(raw)) return 3;
+  return Math.max(1, Math.min(6, raw));
+}
+
+export function getActiveRunCount(): number {
+  return activeRuns;
+}
+
+export function acquireRunSlot(limit = getMaxConcurrentRuns()): () => void {
+  if (activeRuns >= limit) {
+    throw new Error(
+      `Concurrent Codex worker limit reached (${activeRuns}/${limit}). Wait for active delegations to finish before starting another.`,
+    );
+  }
+  activeRuns += 1;
+  let released = false;
+  return () => {
+    if (!released) {
+      released = true;
+      activeRuns = Math.max(0, activeRuns - 1);
+    }
+  };
+}
 
 async function isExecutable(candidate: string): Promise<boolean> {
   try {
@@ -100,6 +128,7 @@ export function buildDelegateArgs(opts: {
   worktree: boolean;
   ephemeral: boolean;
   skipGitRepoCheck: boolean;
+  outputSchemaPath?: string;
   model?: string;
   reasoningEffort?: CodexDelegateInput['reasoningEffort'];
   profile?: string;
@@ -125,6 +154,7 @@ export function buildDelegateArgs(opts: {
   }
 
   if (opts.ephemeral) args.push('--ephemeral');
+  if (opts.outputSchemaPath) args.push('--output-schema', opts.outputSchemaPath);
   if (opts.model) args.push('-m', opts.model);
   if (opts.reasoningEffort) args.push('-c', `model_reasoning_effort="${opts.reasoningEffort}"`);
   if (opts.profile) args.push('-p', opts.profile);
@@ -146,6 +176,7 @@ export function buildResumeArgs(opts: {
   worktree: boolean;
   ephemeral: boolean;
   skipGitRepoCheck: boolean;
+  outputSchemaPath?: string;
   model?: string;
   reasoningEffort?: CodexResumeInput['reasoningEffort'];
   images?: string[];
@@ -168,6 +199,42 @@ export function buildResumeArgs(opts: {
   }
 
   if (opts.ephemeral) args.push('--ephemeral');
+  if (opts.outputSchemaPath) args.push('--output-schema', opts.outputSchemaPath);
+  if (opts.model) args.push('-m', opts.model);
+  if (opts.reasoningEffort) args.push('-c', `model_reasoning_effort="${opts.reasoningEffort}"`);
+
+  for (const img of opts.images ?? []) {
+    args.push('-i', img);
+  }
+
+  args.push(opts.sessionId, '-');
+  return args;
+}
+
+export function buildForkArgs(opts: {
+  sessionId: string;
+  sandbox: SandboxMode;
+  ephemeral: boolean;
+  skipGitRepoCheck: boolean;
+  outputSchemaPath?: string;
+  model?: string;
+  reasoningEffort?: CodexDelegateInput['reasoningEffort'];
+  images?: string[];
+}): string[] {
+  if (!isSafeFlagValue(opts.sessionId)) {
+    throw new Error('Invalid sessionId value');
+  }
+  if (opts.model && !isSafeFlagValue(opts.model)) {
+    throw new Error('Invalid model value');
+  }
+
+  // `codex exec fork` does not support `--sandbox`, `-C`, `--color`, `-p`, or `--add-dir`.
+  // Run inside the target worktree cwd and clamp sandbox via `-c sandbox_mode="..."`.
+  const args = ['exec', 'fork', '-c', `sandbox_mode="${opts.sandbox}"`, '--json'];
+
+  if (opts.skipGitRepoCheck) args.push('--skip-git-repo-check');
+  if (opts.ephemeral) args.push('--ephemeral');
+  if (opts.outputSchemaPath) args.push('--output-schema', opts.outputSchemaPath);
   if (opts.model) args.push('-m', opts.model);
   if (opts.reasoningEffort) args.push('-c', `model_reasoning_effort="${opts.reasoningEffort}"`);
 
@@ -235,6 +302,17 @@ export function buildReviewArgs(opts: {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+export function tryParseJsonObject(text: string): Record<string, unknown> | undefined {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{')) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return isObject(parsed) && !Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function parseCodexJsonl(rawStdout: string): ParsedCodexJsonl {
