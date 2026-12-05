@@ -1,0 +1,26 @@
+{
+  "name": "@illejivin/codex-subagent-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --minify --platform=node --format=cjs --target=node20 --outfile=dist/server.cjs",
+    "check": "tsc --noEmit",
+    "test:unit": "esbuild src/codex.ts src/validation.ts --bundle --platform=node --format=esm --target=node20 --outdir=test/.build && node --test test/unit.test.mjs",
+    "test:protocol": "node test/smoke.mjs --protocol-only",
+    "test": "node test/smoke.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.0.0",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.0.0",
+    "@types/node": "24.10.1",
+    "esbuild": "0.28.1",
+    "typescript": "5.9.3"
+  }
+}

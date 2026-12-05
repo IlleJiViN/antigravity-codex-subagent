@@ -1,0 +1,4 @@
+node_modules/
+mcp/test/.build/
+.DS_Store
+*.log

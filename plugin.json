@@ -1,0 +1,18 @@
+{
+  "name": "codex-subagent",
+  "displayName": "Codex Subagent",
+  "version": "0.1.0",
+  "description": "Orchestrate the local OpenAI Codex CLI as a guarded Antigravity worker through MCP tools, a custom subagent, and a workflow skill.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "IlleJiViN",
+    "url": "https://github.com/IlleJiViN"
+  },
+  "homepage": "https://github.com/IlleJiViN/antigravity-codex-subagent",
+  "repository": "https://github.com/IlleJiViN/antigravity-codex-subagent",
+  "suggestedPrompts": [
+    "Delegate a read-only second opinion on this bug to Codex",
+    "Run a Codex code review on my uncommitted changes",
+    "Fan out parallel Codex workers across modules in isolated worktrees"
+  ]
+}

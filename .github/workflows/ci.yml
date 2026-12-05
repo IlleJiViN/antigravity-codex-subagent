@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 24]
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: mcp/package-lock.json
+      - name: Install dependencies
+        working-directory: mcp
+        run: npm ci
+      - name: Type-check
+        working-directory: mcp
+        run: npm run check
+      - name: Build bundled server
+        working-directory: mcp
+        run: npm run build
+      - name: Unit tests
+        working-directory: mcp
+        run: npm run test:unit
+      - name: Test MCP protocol
+        working-directory: mcp
+        run: npm run test:protocol
+      - name: Verify fallback CLI runner syntax
+        run: node skills/delegate-to-codex/scripts/codex-delegate.mjs --help
+      - name: Verify generated bundle is current
+        run: git diff --exit-code -- mcp/dist/server.cjs
