@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 
-import { spawn } from 'node:child_process';
 import { access, readFile, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+
+const require = createRequire(new URL('../../../mcp/package.json', import.meta.url));
+const { spawn } = require('cross-spawn');
 
 const VERSION = '0.2.0';
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;

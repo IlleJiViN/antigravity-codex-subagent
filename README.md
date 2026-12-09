@@ -20,7 +20,7 @@ This project is the architectural inverse of [codex-antigravity-subagent](https:
   - `codex_fork_eval`: creates a **disposable detached Git worktree** (optionally forking an existing `sessionId` via `codex exec fork` and snapshotting tracked uncommitted changes via `includeUncommitted`), runs Codex with a default structured judgment schema, captures `changedFiles` / `diffStat` / unified `diff` for Antigravity evaluation, and **automatically deletes the temporary worktree** (`cleanup: true` default).
   - `codex_cleanup_worktree`: removes one or all worktrees retained when `codex_fork_eval` is called with `cleanup: false`.
 - **Custom Subagent (`agents/codex-worker.md`)**: `codex-worker` with `inheritMcp: true` for parallel fan-out via Antigravity's `invoke_subagent` or `run_workflow`.
-- **Skill & Fallback Runner (`skills/delegate-to-codex/`)**: teaches Antigravity the Evaluator Rubric (`APPROVE` / `REVISE` / `REJECT`), Fork-Evaluate-Discard workflow, and provides the zero-dependency `scripts/codex-delegate.mjs` fallback CLI runner.
+- **Skill & Fallback Runner (`skills/delegate-to-codex/`)**: teaches Antigravity the Evaluator Rubric (`APPROVE` / `REVISE` / `REJECT`), Fork-Evaluate-Discard workflow, and provides the `scripts/codex-delegate.mjs` fallback CLI runner with its cross-platform process-launch dependency.
 - **Always-on Safety Rule (`rules/AGENTS.md`)**: enforces `read-only` defaults, disposable worktree evaluation for speculative edits, revision caps, bounded user-initiated usage, and anti-recursion.
 
 ## Requirements
@@ -44,6 +44,7 @@ Clone this repository and install the runtime plugin bundle into `~/.gemini/conf
 ```bash
 git clone https://github.com/IlleJiViN/antigravity-codex-subagent.git
 cd antigravity-codex-subagent
+npm ci --prefix mcp --omit=dev
 ./scripts/install.sh
 ```
 
