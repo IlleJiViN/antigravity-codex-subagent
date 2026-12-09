@@ -17,11 +17,12 @@ import {
   runProcess,
   tryParseJsonObject,
 } from './.build/codex.js';
-import { isSafeFlagValue } from './.build/validation.js';
+import { isSafeFlagValue, MAX_ACTIVE_WORKTREES } from './.build/validation.js';
 import {
   captureWorktreeChanges,
   createForkWorktree,
   getActiveWorktree,
+  listActiveWorktrees,
   removeForkWorktree,
 } from './.build/worktree.js';
 
@@ -273,7 +274,9 @@ test('managed fork worktree creates isolated baseline, captures tracked+untracke
 
     const wt = await createForkWorktree(repoDir, { includeUncommitted: true });
     assert.equal(wt.appliedUncommitted, true);
-    assert.ok(getActiveWorktree(wt.worktreeId));
+    assert.ok(await getActiveWorktree(wt.worktreeId));
+    const reloadedWorktreeModule = await import(`./.build/worktree.js?reload=${Date.now()}`);
+    assert.deepEqual(await reloadedWorktreeModule.getActiveWorktree(wt.worktreeId), wt);
 
     // Modify tracked file and create an untracked file inside disposable worktree
     await writeFile(path.join(wt.worktreePath, 'app.txt'), 'line1\nlocal-uncommitted\nfork-change\n', 'utf8');
@@ -285,11 +288,24 @@ test('managed fork worktree creates isolated baseline, captures tracked+untracke
     assert.match(captured.diff, /\+fork-change/);
     assert.doesNotMatch(captured.diff, /\+local-uncommitted/); // baseline isolated!
     assert.match(captured.diff, /\+brand new/);
+    const invalidWorktreePath = await mkdtemp(path.join(os.tmpdir(), 'codex-wt-invalid-'));
+    try {
+      await assert.rejects(
+        captureWorktreeChanges(invalidWorktreePath, wt.baselineSha),
+        /Failed to inspect worktree status/,
+      );
+    } finally {
+      await rm(invalidWorktreePath, { recursive: true, force: true });
+    }
+    await assert.rejects(
+      captureWorktreeChanges(wt.worktreePath, 'missing-baseline'),
+      /Failed to capture worktree diff stat/,
+    );
 
     const wtPath = wt.worktreePath;
-    const removed = await removeForkWorktree(wt.worktreeId);
+    const removed = await reloadedWorktreeModule.removeForkWorktree(wt.worktreeId);
     assert.equal(removed.removed, true);
-    assert.equal(getActiveWorktree(wt.worktreeId), undefined);
+    assert.equal(await getActiveWorktree(wt.worktreeId), undefined);
     assert.equal(existsSync(wtPath), false);
 
     // Main repo remains completely untouched
@@ -298,6 +314,43 @@ test('managed fork worktree creates isolated baseline, captures tracked+untracke
     assert.equal(existsSync(path.join(repoDir, 'new-file.txt')), false);
   } finally {
     await rm(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('managed fork worktree limit includes concurrent creations', async () => {
+  const existingWorktrees = await listActiveWorktrees();
+  const availableSlots = Math.max(0, MAX_ACTIVE_WORKTREES - existingWorktrees.length);
+  const repoDirs = await Promise.all(
+    Array.from({ length: availableSlots + 1 }, () => mkdtemp(path.join(os.tmpdir(), 'codex-wt-limit-'))),
+  );
+  const createdWorktrees = [];
+
+  try {
+    for (const repoDir of repoDirs) {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+      await writeFile(path.join(repoDir, 'app.txt'), 'line1\n', 'utf8');
+      execFileSync('git', ['add', 'app.txt'], { cwd: repoDir });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir });
+    }
+
+    const results = await Promise.allSettled(
+      repoDirs.map((repoDir) => createForkWorktree(repoDir, { includeUncommitted: false })),
+    );
+    for (const result of results) {
+      if (result.status === 'fulfilled') createdWorktrees.push(result.value);
+    }
+
+    assert.equal(createdWorktrees.length, availableSlots);
+    if (availableSlots < repoDirs.length) {
+      const rejected = results.find((result) => result.status === 'rejected');
+      assert.ok(rejected && rejected.status === 'rejected');
+      assert.match(String(rejected.reason), /Active managed worktree limit reached/);
+    }
+  } finally {
+    await Promise.all(createdWorktrees.map((worktree) => removeForkWorktree(worktree.worktreeId)));
+    await Promise.all(repoDirs.map((repoDir) => rm(repoDir, { recursive: true, force: true })));
   }
 });
 
@@ -324,4 +377,20 @@ test('runProcess handles stdin piping, truncation, and timeouts', async () => {
     { cwd: process.cwd(), timeoutMs: 50 },
   );
   assert.equal(timedOut.timedOut, true);
+
+  if (process.platform === 'win32') {
+    const scriptDir = await mkdtemp(path.join(os.tmpdir(), 'codex-spawn-test-'));
+    try {
+      const scriptPath = path.join(scriptDir, 'codex.cmd');
+      await writeFile(scriptPath, '@echo off\r\necho %1\r\n', 'utf8');
+      const commandScript = await runProcess(scriptPath, ['windows-cli-ok'], {
+        cwd: scriptDir,
+        timeoutMs: 5000,
+      });
+      assert.equal(commandScript.exitCode, 0);
+      assert.match(commandScript.stdout, /windows-cli-ok/);
+    } finally {
+      await rm(scriptDir, { recursive: true, force: true });
+    }
+  }
 });

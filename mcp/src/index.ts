@@ -572,6 +572,13 @@ export function createServer(): McpServer {
         }
         return errorResult(
           `Codex fork_eval failed: ${error instanceof Error ? error.message : String(error)}`,
+          worktree && !input.cleanup
+            ? {
+                worktreeId: worktree.worktreeId,
+                worktreePath: worktree.worktreePath,
+                cleanedUp: false,
+              }
+            : undefined,
         );
       } finally {
         await schemaHandle?.cleanup();
@@ -608,7 +615,7 @@ export function createServer(): McpServer {
             ],
             structuredContent: {
               removedIds,
-              remainingCount: listActiveWorktrees().length,
+              remainingCount: (await listActiveWorktrees()).length,
             },
           };
         }
@@ -617,7 +624,7 @@ export function createServer(): McpServer {
           return errorResult('Provide worktreeId or set all=true.');
         }
 
-        const existing = getActiveWorktree(input.worktreeId);
+        const existing = await getActiveWorktree(input.worktreeId);
         if (!existing) {
           return errorResult(`Unknown or already cleaned-up worktreeId: ${input.worktreeId}`);
         }
@@ -634,7 +641,7 @@ export function createServer(): McpServer {
           ],
           structuredContent: {
             removedIds: res.removed ? [input.worktreeId] : [],
-            remainingCount: listActiveWorktrees().length,
+            remainingCount: (await listActiveWorktrees()).length,
           },
         };
       } catch (error) {

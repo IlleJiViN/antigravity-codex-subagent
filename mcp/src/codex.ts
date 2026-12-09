@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn } from 'cross-spawn';
 import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import os from 'node:os';
@@ -453,7 +453,7 @@ export function runProcess(
       timedOut = true;
       child.kill('SIGTERM');
       killTimer = setTimeout(() => {
-        if (!child.killed) {
+        if (child.exitCode === null && child.signalCode === null) {
           child.kill('SIGKILL');
         }
       }, 5000);
