@@ -7,11 +7,12 @@ import {
   buildForkArgs,
   buildResumeArgs,
   buildReviewArgs,
+  extractStructuredJson,
   findCodex,
   formatToolOutput,
   parseCodexJsonl,
   runProcess,
-  tryParseJsonObject,
+  summarizeJudgment,
 } from './codex.js';
 import {
   DEFAULT_JUDGMENT_SCHEMA,
@@ -177,6 +178,9 @@ export function createServer(): McpServer {
         });
 
         const parsed = parseCodexJsonl(result.stdout);
+        const structuredResponse = input.outputSchema
+          ? extractStructuredJson(parsed.agentMessages, parsed.finalMessage)
+          : undefined;
         const formatted = formatToolOutput(
           result,
           parsed,
@@ -186,11 +190,10 @@ export function createServer(): McpServer {
             cwd: resolvedCwd,
             worktree: input.worktree,
             timeoutSeconds: input.timeoutSeconds,
+            structuredJsonCheck: input.outputSchema ? (structuredResponse ? 'ok' : 'unparsed') : undefined,
           },
           input.outputFormat,
         );
-
-        const structuredResponse = input.outputSchema ? tryParseJsonObject(parsed.finalMessage) : undefined;
 
         return {
           content: [{ type: 'text', text: formatted.text }],
@@ -277,6 +280,9 @@ export function createServer(): McpServer {
         });
 
         const parsed = parseCodexJsonl(result.stdout);
+        const structuredResponse = input.outputSchema
+          ? extractStructuredJson(parsed.agentMessages, parsed.finalMessage)
+          : undefined;
         const formatted = formatToolOutput(
           result,
           parsed,
@@ -286,11 +292,10 @@ export function createServer(): McpServer {
             cwd: resolvedCwd,
             worktree: input.worktree,
             timeoutSeconds: input.timeoutSeconds,
+            structuredJsonCheck: input.outputSchema ? (structuredResponse ? 'ok' : 'unparsed') : undefined,
           },
           input.outputFormat,
         );
-
-        const structuredResponse = input.outputSchema ? tryParseJsonObject(parsed.finalMessage) : undefined;
 
         return {
           content: [{ type: 'text', text: formatted.text }],
@@ -489,7 +494,9 @@ export function createServer(): McpServer {
 
         const parsed = parseCodexJsonl(result.stdout);
         const captured = await captureWorktreeChanges(worktree.worktreePath, worktree.baselineSha);
-        const judgment = effectiveSchema ? tryParseJsonObject(parsed.finalMessage) : undefined;
+        const judgment = effectiveSchema
+          ? extractStructuredJson(parsed.agentMessages, parsed.finalMessage)
+          : undefined;
 
         let cleanedUp = false;
         let cleanupWarning: string | undefined;
@@ -511,6 +518,7 @@ export function createServer(): McpServer {
             cwd: worktree.worktreePath,
             worktree: true,
             timeoutSeconds: input.timeoutSeconds,
+            judgmentStatus: effectiveSchema ? summarizeJudgment(judgment) : undefined,
           },
           input.outputFormat,
         );
