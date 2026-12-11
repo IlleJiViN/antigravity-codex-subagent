@@ -12,9 +12,11 @@ import {
   buildForkArgs,
   buildResumeArgs,
   buildReviewArgs,
+  extractStructuredJson,
   formatToolOutput,
   parseCodexJsonl,
   runProcess,
+  summarizeJudgment,
   tryParseJsonObject,
 } from './.build/codex.js';
 import { isSafeFlagValue } from './.build/validation.js';
@@ -245,6 +247,52 @@ test('parseCodexJsonl and tryParseJsonObject parse events and structured JSON', 
   assert.equal(formatted.isError, false);
   assert.match(formatted.text, /action=fork_eval/);
   assert.match(formatted.text, /thread_id=01a245df-9850-7e21-a353-d4ec62652299/);
+});
+
+test('extractStructuredJson and summarizeJudgment handle commentary before JSON and fenced JSON blocks', () => {
+  const sampleWithCommentary = [
+    '{"type":"thread.started","thread_id":"01a245df-9850-7e21-a353-d4ec62652299"}',
+    '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Applying the minimal fix and running tests."}}',
+    '{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"{\\"status\\":\\"ready_for_review\\",\\"summary\\":\\"ok\\",\\"confidence\\":\\"high\\"}"}}',
+    '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}',
+  ].join('\n');
+
+  const parsed = parseCodexJsonl(sampleWithCommentary);
+  assert.equal(tryParseJsonObject(parsed.finalMessage), undefined);
+
+  const judgment = extractStructuredJson(parsed.agentMessages, parsed.finalMessage);
+  assert.deepEqual(judgment, {
+    status: 'ready_for_review',
+    summary: 'ok',
+    confidence: 'high',
+  });
+  assert.equal(summarizeJudgment(judgment), 'ready_for_review(high)');
+  assert.equal(summarizeJudgment({ status: 'needs_decision' }), 'needs_decision');
+  assert.equal(summarizeJudgment({ ok: true }), 'parsed');
+  assert.equal(summarizeJudgment(undefined), 'unparsed');
+
+  const fenced = extractStructuredJson([
+    'Done checking.',
+    'Here is the summary:\n```json\n{"status":"blocked","summary":"missing secret"}\n```',
+  ]);
+  assert.deepEqual(fenced, { status: 'blocked', summary: 'missing secret' });
+
+  const formatted = formatToolOutput(
+    { exitCode: 0, stdout: sampleWithCommentary, stderr: '', timedOut: false, truncated: false },
+    parsed,
+    {
+      action: 'fork_eval',
+      sandbox: 'workspace-write',
+      cwd: '/tmp',
+      worktree: true,
+      timeoutSeconds: 60,
+      judgmentStatus: summarizeJudgment(judgment),
+      structuredJsonCheck: 'ok',
+    },
+    'text',
+  );
+  assert.match(formatted.text, /judgment=ready_for_review\(high\)/);
+  assert.match(formatted.text, /structured_json=ok/);
 });
 
 test('acquireRunSlot enforces concurrency cap and releases cleanly', () => {

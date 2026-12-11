@@ -47,7 +47,19 @@ export type ToolRunMeta = {
   cwd: string;
   worktree: boolean;
   timeoutSeconds: number;
+  judgmentStatus?: string;
+  structuredJsonCheck?: 'ok' | 'unparsed';
 };
+
+export function summarizeJudgment(judgment: Record<string, unknown> | undefined): string {
+  if (!judgment) return 'unparsed';
+  if (typeof judgment.status === 'string' && judgment.status) {
+    return typeof judgment.confidence === 'string' && judgment.confidence
+      ? `${judgment.status}(${judgment.confidence})`
+      : judgment.status;
+  }
+  return 'parsed';
+}
 
 let activeRuns = 0;
 
@@ -315,6 +327,30 @@ export function tryParseJsonObject(text: string): Record<string, unknown> | unde
   }
 }
 
+function tryParseFencedJsonObject(text: string): Record<string, unknown> | undefined {
+  const direct = tryParseJsonObject(text);
+  if (direct) return direct;
+
+  const trimmed = text.trim();
+  const fenceMatch = trimmed.match(/```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i);
+  if (!fenceMatch) return undefined;
+  return tryParseJsonObject(fenceMatch[1]);
+}
+
+export function extractStructuredJson(
+  agentMessages: string[],
+  fallbackText?: string,
+): Record<string, unknown> | undefined {
+  for (let i = agentMessages.length - 1; i >= 0; i -= 1) {
+    const parsed = tryParseFencedJsonObject(agentMessages[i]);
+    if (parsed) return parsed;
+  }
+  if (fallbackText) {
+    return tryParseFencedJsonObject(fallbackText);
+  }
+  return undefined;
+}
+
 export function parseCodexJsonl(rawStdout: string): ParsedCodexJsonl {
   const agentMessages: string[] = [];
   const warnings: string[] = [];
@@ -521,6 +557,8 @@ export function formatToolOutput(
   if (parsed.threadId) footerParts.push(`thread_id=${parsed.threadId}`);
   if (meta.worktree) footerParts.push(`worktree=true`);
   if (parsed.worktreePath) footerParts.push(`worktree_path=${parsed.worktreePath}`);
+  if (meta.judgmentStatus) footerParts.push(`judgment=${meta.judgmentStatus}`);
+  if (meta.structuredJsonCheck) footerParts.push(`structured_json=${meta.structuredJsonCheck}`);
 
   const body = sections.filter(Boolean).join('\n\n') || '(Codex returned no output)';
   return {

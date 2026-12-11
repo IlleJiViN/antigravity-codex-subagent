@@ -109,6 +109,7 @@ try {
     });
     assert.notEqual(forkEval.isError, true);
     assert.equal(forkEval.structuredContent?.cleanedUp, true);
+    assert.match(forkEval.content[0].text, /judgment=(ready_for_review|needs_decision|blocked)\(/);
     assert.ok(
       ['ready_for_review', 'needs_decision', 'blocked'].includes(
         forkEval.structuredContent?.judgment?.status,
