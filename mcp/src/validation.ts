@@ -7,16 +7,25 @@ import * as z from 'zod/v4';
 export const VERSION = '0.2.0';
 export const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 export const MAX_DIFF_BYTES = 256 * 1024;
+export const MAX_DELTA_STAT_BYTES = 8 * 1024;
 export const MAX_SCHEMA_BYTES = 64 * 1024;
 export const MAX_ACTIVE_WORKTREES = 4;
 export const MAX_PROMPT_CHARS = 100_000;
 export const SANDBOX_MODES = ['read-only', 'workspace-write'] as const;
 export const OUTPUT_FORMATS = ['text', 'jsonl'] as const;
 export const REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'ultra'] as const;
+export const AUTH_MODES = ['inherit', 'subscription', 'api-key'] as const;
 
 export type SandboxMode = (typeof SANDBOX_MODES)[number];
 export type OutputFormat = (typeof OUTPUT_FORMATS)[number];
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
+export type AuthMode = (typeof AUTH_MODES)[number];
+
+export type PathBoundaryViolation = {
+  path: string;
+  reason: 'forbidden' | 'outside_allowed';
+  matchedPattern?: string;
+};
 
 export const DEFAULT_JUDGMENT_SCHEMA: Record<string, unknown> = {
   type: 'object',
@@ -72,6 +81,107 @@ export function safeFlagString(label: string, maxLength = 200) {
     });
 }
 
+export const pathPatternListSchema = z
+  .array(z.string().trim().min(1).max(300))
+  .max(64)
+  .optional();
+
+export function normalizeRelativePath(targetPath: string): string {
+  let normalized = targetPath.trim().replace(/\\/g, '/');
+  while (normalized.startsWith('./')) {
+    normalized = normalized.slice(2);
+  }
+  normalized = normalized.replace(/\/+/g, '/');
+  if (normalized.length > 1 && normalized.endsWith('/')) {
+    normalized = normalized.slice(0, -1);
+  }
+  return normalized;
+}
+
+function globToRegExp(pattern: string): RegExp {
+  let regexBody = '';
+  let i = 0;
+  while (i < pattern.length) {
+    if (pattern.startsWith('**/', i)) {
+      regexBody += '(?:.*/)?';
+      i += 3;
+      continue;
+    }
+    if (pattern.startsWith('**', i)) {
+      regexBody += '.*';
+      i += 2;
+      continue;
+    }
+    const ch = pattern[i];
+    if (ch === '*') {
+      regexBody += '[^/]*';
+    } else if (ch === '?') {
+      regexBody += '[^/]';
+    } else {
+      regexBody += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+    i += 1;
+  }
+  return new RegExp(`^${regexBody}$`);
+}
+
+export function matchesPathPattern(filePath: string, rawPattern: string): boolean {
+  const normFile = normalizeRelativePath(filePath);
+  let pattern = rawPattern.trim().replace(/\\/g, '/');
+  while (pattern.startsWith('./')) {
+    pattern = pattern.slice(2);
+  }
+  pattern = pattern.replace(/\/+/g, '/');
+  if (!pattern || !normFile) return false;
+  if (pattern === '.' || pattern === '**') return true;
+
+  const hasWildcard = /[*?]/.test(pattern);
+  if (hasWildcard) {
+    const cleanPattern = pattern.endsWith('/') ? `${pattern}**` : pattern;
+    return globToRegExp(cleanPattern).test(normFile);
+  }
+
+  if (pattern.endsWith('/')) {
+    const dirPrefix = pattern.slice(0, -1);
+    return normFile === dirPrefix || normFile.startsWith(`${dirPrefix}/`);
+  }
+
+  return normFile === pattern || normFile.startsWith(`${pattern}/`);
+}
+
+export function evaluatePathBoundaries(
+  changedFiles: string[],
+  allowedPaths?: string[],
+  forbiddenPaths?: string[],
+): PathBoundaryViolation[] {
+  const violations: PathBoundaryViolation[] = [];
+  const hasAllowed = Boolean(allowedPaths && allowedPaths.length > 0);
+
+  for (const filePath of changedFiles) {
+    const forbiddenMatch = forbiddenPaths?.find((pattern) => matchesPathPattern(filePath, pattern));
+    if (forbiddenMatch) {
+      violations.push({
+        path: filePath,
+        reason: 'forbidden',
+        matchedPattern: forbiddenMatch,
+      });
+      continue;
+    }
+
+    if (hasAllowed) {
+      const allowedMatch = allowedPaths?.some((pattern) => matchesPathPattern(filePath, pattern));
+      if (!allowedMatch) {
+        violations.push({
+          path: filePath,
+          reason: 'outside_allowed',
+        });
+      }
+    }
+  }
+
+  return violations;
+}
+
 export const codexCheckInputSchema = z.object({});
 
 export const codexDelegateInputSchema = z.object({
@@ -91,6 +201,8 @@ export const codexDelegateInputSchema = z.object({
   profile: safeFlagString('profile').optional(),
   addDirs: z.array(z.string().min(1)).max(16).optional().describe('Additional writable directories (only allowed with workspace-write)'),
   images: z.array(z.string().min(1)).max(8).optional().describe('Optional image file paths to attach'),
+  allowedPaths: pathPatternListSchema.describe('Optional relative path/dir/glob allowlist audited against modified files'),
+  forbiddenPaths: pathPatternListSchema.describe('Optional relative path/dir/glob denylist audited against modified files'),
   skipGitRepoCheck: z.boolean().default(true).describe('Allow running outside a Git repository (ignored when worktree is true)'),
 });
 
@@ -110,6 +222,8 @@ export const codexResumeInputSchema = z.object({
   model: safeFlagString('model').optional(),
   reasoningEffort: z.enum(REASONING_EFFORTS).optional(),
   images: z.array(z.string().min(1)).max(8).optional().describe('Optional image file paths to attach'),
+  allowedPaths: pathPatternListSchema.describe('Optional relative path/dir/glob allowlist audited against net-delta files'),
+  forbiddenPaths: pathPatternListSchema.describe('Optional relative path/dir/glob denylist audited against net-delta files'),
   skipGitRepoCheck: z.boolean().default(true).describe('Allow running outside a Git repository (ignored when worktree is true)'),
 });
 
@@ -147,6 +261,8 @@ export const codexForkEvalInputSchema = z.object({
   reasoningEffort: z.enum(REASONING_EFFORTS).optional(),
   profile: safeFlagString('profile').optional(),
   images: z.array(z.string().min(1)).max(8).optional().describe('Optional image file paths to attach'),
+  allowedPaths: pathPatternListSchema.describe('Optional relative path/dir/glob allowlist audited against worktree changes'),
+  forbiddenPaths: pathPatternListSchema.describe('Optional relative path/dir/glob denylist audited against worktree changes'),
 });
 
 export const codexCleanupWorktreeInputSchema = z.object({

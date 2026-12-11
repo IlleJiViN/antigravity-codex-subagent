@@ -13,6 +13,37 @@ const VALID_ACTIONS = ['delegate', 'resume', 'review'];
 const VALID_SANDBOXES = ['read-only', 'workspace-write'];
 const VALID_FORMATS = ['text', 'jsonl'];
 const VALID_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'ultra'];
+const VALID_AUTH_MODES = ['inherit', 'subscription', 'api-key'];
+const API_ENV_VARS_TO_STRIP = ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL'];
+
+if (process.env.CODEX_SUBAGENT_ACTIVE === '1') {
+  process.stderr.write('Recursive codex-subagent invocation blocked (CODEX_SUBAGENT_ACTIVE=1).\n');
+  process.exit(1);
+}
+
+function getRuntimeConfig() {
+  const defaultModel = process.env.CODEX_DEFAULT_MODEL?.trim();
+  const defaultEffort = process.env.CODEX_DEFAULT_REASONING_EFFORT?.trim();
+  const rawAuthMode = process.env.CODEX_AUTH_MODE?.trim();
+  const authMode = VALID_AUTH_MODES.includes(rawAuthMode) ? rawAuthMode : 'inherit';
+  const childEnv = { ...process.env, CODEX_SUBAGENT_ACTIVE: '1' };
+  const strippedVars = [];
+  if (authMode === 'subscription') {
+    for (const key of API_ENV_VARS_TO_STRIP) {
+      if (key in childEnv && childEnv[key] !== undefined) {
+        strippedVars.push(key);
+        delete childEnv[key];
+      }
+    }
+  }
+  return {
+    defaultModel: defaultModel && isSafeFlagValue(defaultModel) ? defaultModel : undefined,
+    defaultEffort: defaultEffort && VALID_EFFORTS.includes(defaultEffort) ? defaultEffort : undefined,
+    authMode,
+    childEnv,
+    strippedVars,
+  };
+}
 
 function fail(message, exitCode = 2) {
   process.stderr.write(`${message}\n`);
@@ -117,12 +148,12 @@ async function isInsideGitRepo(dirPath) {
   }
 }
 
-function run(executable, args, cwd, timeoutMs, stdinText) {
+function run(executable, args, cwd, timeoutMs, stdinText, env = process.env) {
   return new Promise((resolve, reject) => {
     const useStdin = stdinText !== undefined;
     const child = spawn(executable, args, {
       cwd,
-      env: process.env,
+      env,
       windowsHide: true,
       stdio: [useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
@@ -229,15 +260,30 @@ if (options.help) {
 const executable = await findCodex();
 if (!executable) fail('Codex CLI was not found. Install `@openai/codex` and authenticate with `codex login` first.', 1);
 
+const runtimeConfig = getRuntimeConfig();
+
 if (options.check) {
   const [versionRes, authRes] = await Promise.all([
-    run(executable, ['--version'], process.cwd(), 10_000),
-    run(executable, ['login', 'status'], process.cwd(), 10_000),
+    run(executable, ['--version'], process.cwd(), 10_000, undefined, runtimeConfig.childEnv),
+    run(executable, ['login', 'status'], process.cwd(), 10_000, undefined, runtimeConfig.childEnv),
   ]);
   const version = versionRes.stdout.trim() || versionRes.stderr.trim() || 'unknown';
   const authStatus = [authRes.stdout.trim(), authRes.stderr.trim()].filter(Boolean).join('\n') || 'unknown';
   const authenticated = authRes.exitCode === 0 && !authRes.timedOut;
-  process.stdout.write(`${JSON.stringify({ available: true, authenticated, executable, version, authStatus, runnerVersion: VERSION })}\n`);
+  process.stdout.write(
+    `${JSON.stringify({
+      available: true,
+      authenticated,
+      executable,
+      version,
+      authStatus,
+      authMode: runtimeConfig.authMode,
+      defaultModel: runtimeConfig.defaultModel ?? null,
+      defaultReasoningEffort: runtimeConfig.defaultEffort ?? null,
+      strippedApiEnvVars: runtimeConfig.strippedVars,
+      runnerVersion: VERSION,
+    })}\n`,
+  );
   process.exit(authenticated ? 0 : 1);
 }
 
@@ -280,6 +326,10 @@ async function readPromptFile(filePath) {
   return text;
 }
 
+const effectiveModel = options.model ?? runtimeConfig.defaultModel;
+const effectiveEffort = options['reasoning-effort'] ?? runtimeConfig.defaultEffort;
+const forceOpenAiProvider = runtimeConfig.authMode === 'subscription';
+
 let codexArgs = [];
 let stdinPrompt;
 let effectiveSandbox = 'read-only';
@@ -300,8 +350,9 @@ if (action === 'delegate') {
   if (options.worktree) codexArgs.push('--worktree');
   else codexArgs.push('--skip-git-repo-check');
   if (options.ephemeral) codexArgs.push('--ephemeral');
-  if (options.model) codexArgs.push('-m', options.model);
-  if (options['reasoning-effort']) codexArgs.push('-c', `model_reasoning_effort="${options['reasoning-effort']}"`);
+  if (forceOpenAiProvider) codexArgs.push('-c', 'model_provider="openai"');
+  if (effectiveModel) codexArgs.push('-m', effectiveModel);
+  if (effectiveEffort) codexArgs.push('-c', `model_reasoning_effort="${effectiveEffort}"`);
   if (options.profile) codexArgs.push('-p', options.profile);
   for (const dir of options.addDirs) codexArgs.push('--add-dir', path.resolve(dir));
   for (const img of options.images) codexArgs.push('-i', path.resolve(img));
@@ -321,8 +372,9 @@ if (action === 'delegate') {
   if (options.worktree) codexArgs.push('--worktree');
   else codexArgs.push('--skip-git-repo-check');
   if (options.ephemeral) codexArgs.push('--ephemeral');
-  if (options.model) codexArgs.push('-m', options.model);
-  if (options['reasoning-effort']) codexArgs.push('-c', `model_reasoning_effort="${options['reasoning-effort']}"`);
+  if (forceOpenAiProvider) codexArgs.push('-c', 'model_provider="openai"');
+  if (effectiveModel) codexArgs.push('-m', effectiveModel);
+  if (effectiveEffort) codexArgs.push('-c', `model_reasoning_effort="${effectiveEffort}"`);
   for (const img of options.images) codexArgs.push('-i', path.resolve(img));
   codexArgs.push(sessionId, '-');
 } else {
@@ -344,8 +396,9 @@ if (action === 'delegate') {
   codexArgs = ['exec', 'review', '-c', 'sandbox_mode="read-only"', '--json'];
   if (options['skip-git-repo-check']) codexArgs.push('--skip-git-repo-check');
   if (options.ephemeral) codexArgs.push('--ephemeral');
-  if (options.model) codexArgs.push('-m', options.model);
-  if (options['reasoning-effort']) codexArgs.push('-c', `model_reasoning_effort="${options['reasoning-effort']}"`);
+  if (forceOpenAiProvider) codexArgs.push('-c', 'model_provider="openai"');
+  if (effectiveModel) codexArgs.push('-m', effectiveModel);
+  if (effectiveEffort) codexArgs.push('-c', `model_reasoning_effort="${effectiveEffort}"`);
   if (options.title) codexArgs.push('--title', options.title);
 
   if (options.base) {
@@ -360,7 +413,7 @@ if (action === 'delegate') {
   }
 }
 
-const result = await run(executable, codexArgs, workspace, timeoutSeconds * 1000, stdinPrompt);
+const result = await run(executable, codexArgs, workspace, timeoutSeconds * 1000, stdinPrompt, runtimeConfig.childEnv);
 const parsed = parseJsonl(result.stdout);
 
 if (outputFormat === 'jsonl') {
