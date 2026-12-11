@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { chmod, copyFile, lstat, mkdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
 import { runProcess } from './codex.js';
-import { MAX_ACTIVE_WORKTREES, MAX_DIFF_BYTES } from './validation.js';
+import { MAX_ACTIVE_WORKTREES, MAX_DELTA_STAT_BYTES, MAX_DIFF_BYTES, normalizeRelativePath } from './validation.js';
 
 export type ManagedWorktree = {
   worktreeId: string;
@@ -23,7 +24,23 @@ export type CapturedWorktreeDiff = {
   diffTruncated: boolean;
 };
 
+export type GitStatusSnapshot = {
+  repoRoot: string;
+  porcelain: string;
+};
+
+export type WorkspaceTreeSnapshot = {
+  repoRoot: string;
+  treeSha: string;
+};
+
+export type WorkspaceTreeDelta = {
+  changedFiles: string[];
+  diffStat: string;
+};
+
 const WORKTREE_BASE_DIR = path.join(os.tmpdir(), 'antigravity-codex-worktrees');
+const MAX_UNTRACKED_SNAPSHOT_BYTES = 1_048_576;
 const activeWorktrees = new Map<string, ManagedWorktree>();
 
 export function listActiveWorktrees(): ManagedWorktree[] {
@@ -34,26 +51,130 @@ export function getActiveWorktree(worktreeId: string): ManagedWorktree | undefin
   return activeWorktrees.get(worktreeId);
 }
 
-async function runGit(args: string[], cwd: string, stdinText?: string, maxOutputBytes = MAX_DIFF_BYTES * 2) {
+async function runGit(
+  args: string[],
+  cwd: string,
+  stdinText?: string,
+  maxOutputBytes = MAX_DIFF_BYTES * 2,
+  env?: NodeJS.ProcessEnv,
+) {
   return runProcess('git', args, {
     cwd,
     timeoutMs: 30_000,
     stdinText,
     maxOutputBytes,
+    env,
   });
 }
 
-export async function resolveGitContext(cwd: string): Promise<{ repoRoot: string; headSha: string }> {
+export async function resolveRepoRoot(cwd: string): Promise<string | undefined> {
   const top = await runGit(['rev-parse', '--show-toplevel'], cwd, undefined, 64 * 1024);
   if (top.exitCode !== 0 || !top.stdout.trim()) {
+    return undefined;
+  }
+  return top.stdout.trim();
+}
+
+export async function resolveGitContext(cwd: string): Promise<{ repoRoot: string; headSha: string }> {
+  const repoRoot = await resolveRepoRoot(cwd);
+  if (!repoRoot) {
     throw new Error(`Directory is not inside a Git repository: ${cwd}`);
   }
-  const repoRoot = top.stdout.trim();
   const head = await runGit(['rev-parse', 'HEAD'], repoRoot, undefined, 64 * 1024);
   if (head.exitCode !== 0 || !head.stdout.trim()) {
     throw new Error(`Git repository has no HEAD commit yet: ${repoRoot}. Create an initial commit before using codex_fork_eval.`);
   }
   return { repoRoot, headSha: head.stdout.trim() };
+}
+
+export async function captureGitStatusSnapshot(cwd: string): Promise<GitStatusSnapshot | undefined> {
+  const repoRoot = await resolveRepoRoot(cwd);
+  if (!repoRoot) return undefined;
+  const statusRes = await runGit(['status', '--porcelain=v1', '--untracked-files=all', '-z'], repoRoot);
+  if (statusRes.exitCode !== 0) return undefined;
+  return {
+    repoRoot,
+    porcelain: statusRes.stdout,
+  };
+}
+
+export async function captureWorkspaceTreeSnapshot(cwd: string): Promise<WorkspaceTreeSnapshot | undefined> {
+  const repoRoot = await resolveRepoRoot(cwd);
+  if (!repoRoot) return undefined;
+
+  const tempIndexPath = path.join(os.tmpdir(), `codex-delta-idx-${randomUUID()}`);
+  try {
+    const indexPathRes = await runGit(['rev-parse', '--git-path', 'index'], repoRoot, undefined, 16 * 1024);
+    if (indexPathRes.exitCode === 0 && indexPathRes.stdout.trim()) {
+      const realIndexPath = path.resolve(repoRoot, indexPathRes.stdout.trim());
+      if (existsSync(realIndexPath)) {
+        await copyFile(realIndexPath, tempIndexPath);
+      }
+    }
+
+    const indexEnv: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tempIndexPath };
+
+    const addTrackedRes = await runGit(['add', '-u'], repoRoot, undefined, 64 * 1024, indexEnv);
+    if (addTrackedRes.exitCode !== 0) return undefined;
+
+    const untrackedRes = await runGit(
+      ['ls-files', '--others', '--exclude-standard', '-z'],
+      repoRoot,
+      undefined,
+      MAX_DIFF_BYTES,
+    );
+    if (untrackedRes.exitCode === 0 && untrackedRes.stdout) {
+      const candidates = untrackedRes.stdout.split('\0').filter(Boolean);
+      const eligibleFiles: string[] = [];
+      for (const relPath of candidates) {
+        try {
+          const info = await lstat(path.join(repoRoot, relPath));
+          if (info.isFile() && info.size <= MAX_UNTRACKED_SNAPSHOT_BYTES) {
+            eligibleFiles.push(relPath);
+          }
+        } catch {
+          // Skip disappearing or unreadable files.
+        }
+      }
+
+      for (let i = 0; i < eligibleFiles.length; i += 100) {
+        const chunk = eligibleFiles.slice(i, i + 100);
+        await runGit(['add', '--', ...chunk], repoRoot, undefined, 64 * 1024, indexEnv);
+      }
+    }
+
+    const treeRes = await runGit(['write-tree'], repoRoot, undefined, 64 * 1024, indexEnv);
+    if (treeRes.exitCode !== 0 || !treeRes.stdout.trim()) return undefined;
+    return {
+      repoRoot,
+      treeSha: treeRes.stdout.trim(),
+    };
+  } finally {
+    await rm(tempIndexPath, { force: true }).catch(() => {});
+  }
+}
+
+export async function diffWorkspaceTreeSnapshots(
+  repoRoot: string,
+  beforeTree: string,
+  afterTree: string,
+): Promise<WorkspaceTreeDelta> {
+  if (beforeTree === afterTree) {
+    return { changedFiles: [], diffStat: '' };
+  }
+
+  const [namesRes, statRes] = await Promise.all([
+    runGit(['diff', '--name-only', '-z', beforeTree, afterTree], repoRoot, undefined, 128 * 1024),
+    runGit(['diff', '--stat', '--no-color', beforeTree, afterTree], repoRoot, undefined, MAX_DELTA_STAT_BYTES),
+  ]);
+
+  const changedFiles =
+    namesRes.exitCode === 0 && namesRes.stdout
+      ? Array.from(new Set(namesRes.stdout.split('\0').filter(Boolean).map(normalizeRelativePath)))
+      : [];
+  const diffStat = statRes.exitCode === 0 ? statRes.stdout.trim() : '';
+
+  return { changedFiles, diffStat };
 }
 
 export async function createForkWorktree(
@@ -177,7 +298,7 @@ export async function captureWorktreeChanges(
 
   const diffRes = await runGit(['diff', baselineSha], worktreePath, undefined, maxDiffBytes + 1024);
   let diffTruncated = diffRes.truncated;
-  let diffChunks: Buffer[] = [];
+  const diffChunks: Buffer[] = [];
   let usedBytes = 0;
 
   const pushChunk = (text: string) => {

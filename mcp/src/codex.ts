@@ -5,14 +5,26 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  AUTH_MODES,
   MAX_OUTPUT_BYTES,
+  REASONING_EFFORTS,
   isSafeFlagValue,
+  type AuthMode,
   type CodexDelegateInput,
   type CodexResumeInput,
   type CodexReviewInput,
   type OutputFormat,
+  type ReasoningEffort,
   type SandboxMode,
 } from './validation.js';
+
+export const API_ENV_VARS_TO_STRIP = ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL'] as const;
+
+export type RuntimeConfig = {
+  defaultModel?: string;
+  defaultReasoningEffort?: ReasoningEffort;
+  authMode: AuthMode;
+};
 
 export type RunResult = {
   exitCode: number | null;
@@ -47,6 +59,11 @@ export type ToolRunMeta = {
   cwd: string;
   worktree: boolean;
   timeoutSeconds: number;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  authMode?: AuthMode;
+  readOnlyCheck?: 'clean' | 'violation';
+  boundaryCheck?: 'ok' | 'violation';
 };
 
 let activeRuns = 0;
@@ -75,6 +92,50 @@ export function acquireRunSlot(limit = getMaxConcurrentRuns()): () => void {
       activeRuns = Math.max(0, activeRuns - 1);
     }
   };
+}
+
+export function resolveRuntimeConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig {
+  const rawModel = env.CODEX_DEFAULT_MODEL?.trim();
+  const defaultModel = rawModel && isSafeFlagValue(rawModel) ? rawModel : undefined;
+
+  const rawEffort = env.CODEX_DEFAULT_REASONING_EFFORT?.trim() as ReasoningEffort | undefined;
+  const defaultReasoningEffort =
+    rawEffort && (REASONING_EFFORTS as readonly string[]).includes(rawEffort) ? rawEffort : undefined;
+
+  const rawAuthMode = env.CODEX_AUTH_MODE?.trim() as AuthMode | undefined;
+  const authMode: AuthMode =
+    rawAuthMode && (AUTH_MODES as readonly string[]).includes(rawAuthMode) ? rawAuthMode : 'inherit';
+
+  return {
+    defaultModel,
+    defaultReasoningEffort,
+    authMode,
+  };
+}
+
+export function buildCodexChildEnv(
+  authMode: AuthMode,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): { env: NodeJS.ProcessEnv; strippedVars: string[] } {
+  const env: NodeJS.ProcessEnv = { ...baseEnv, CODEX_SUBAGENT_ACTIVE: '1' };
+  const strippedVars: string[] = [];
+
+  if (authMode === 'subscription') {
+    for (const key of API_ENV_VARS_TO_STRIP) {
+      if (key in env && env[key] !== undefined) {
+        strippedVars.push(key);
+        delete env[key];
+      }
+    }
+  }
+
+  return { env, strippedVars };
+}
+
+export function assertNotRecursiveInvocation(env: NodeJS.ProcessEnv = process.env): void {
+  if (env.CODEX_SUBAGENT_ACTIVE === '1') {
+    throw new Error('Recursive codex-subagent invocation blocked (CODEX_SUBAGENT_ACTIVE=1).');
+  }
 }
 
 async function isExecutable(candidate: string): Promise<boolean> {
@@ -132,6 +193,7 @@ export function buildDelegateArgs(opts: {
   model?: string;
   reasoningEffort?: CodexDelegateInput['reasoningEffort'];
   profile?: string;
+  forceOpenAiProvider?: boolean;
   addDirs?: string[];
   images?: string[];
 }): string[] {
@@ -155,6 +217,7 @@ export function buildDelegateArgs(opts: {
 
   if (opts.ephemeral) args.push('--ephemeral');
   if (opts.outputSchemaPath) args.push('--output-schema', opts.outputSchemaPath);
+  if (opts.forceOpenAiProvider) args.push('-c', 'model_provider="openai"');
   if (opts.model) args.push('-m', opts.model);
   if (opts.reasoningEffort) args.push('-c', `model_reasoning_effort="${opts.reasoningEffort}"`);
   if (opts.profile) args.push('-p', opts.profile);
@@ -179,6 +242,7 @@ export function buildResumeArgs(opts: {
   outputSchemaPath?: string;
   model?: string;
   reasoningEffort?: CodexResumeInput['reasoningEffort'];
+  forceOpenAiProvider?: boolean;
   images?: string[];
 }): string[] {
   if (!isSafeFlagValue(opts.sessionId)) {
@@ -200,6 +264,7 @@ export function buildResumeArgs(opts: {
 
   if (opts.ephemeral) args.push('--ephemeral');
   if (opts.outputSchemaPath) args.push('--output-schema', opts.outputSchemaPath);
+  if (opts.forceOpenAiProvider) args.push('-c', 'model_provider="openai"');
   if (opts.model) args.push('-m', opts.model);
   if (opts.reasoningEffort) args.push('-c', `model_reasoning_effort="${opts.reasoningEffort}"`);
 
@@ -219,6 +284,7 @@ export function buildForkArgs(opts: {
   outputSchemaPath?: string;
   model?: string;
   reasoningEffort?: CodexDelegateInput['reasoningEffort'];
+  forceOpenAiProvider?: boolean;
   images?: string[];
 }): string[] {
   if (!isSafeFlagValue(opts.sessionId)) {
@@ -235,6 +301,7 @@ export function buildForkArgs(opts: {
   if (opts.skipGitRepoCheck) args.push('--skip-git-repo-check');
   if (opts.ephemeral) args.push('--ephemeral');
   if (opts.outputSchemaPath) args.push('--output-schema', opts.outputSchemaPath);
+  if (opts.forceOpenAiProvider) args.push('-c', 'model_provider="openai"');
   if (opts.model) args.push('-m', opts.model);
   if (opts.reasoningEffort) args.push('-c', `model_reasoning_effort="${opts.reasoningEffort}"`);
 
@@ -256,6 +323,7 @@ export function buildReviewArgs(opts: {
   skipGitRepoCheck: boolean;
   model?: string;
   reasoningEffort?: CodexReviewInput['reasoningEffort'];
+  forceOpenAiProvider?: boolean;
 }): { args: string[]; stdinPrompt?: string } {
   if (opts.base && !isSafeFlagValue(opts.base)) throw new Error('Invalid base value');
   if (opts.commit && !isSafeFlagValue(opts.commit)) throw new Error('Invalid commit value');
@@ -279,6 +347,7 @@ export function buildReviewArgs(opts: {
 
   if (opts.skipGitRepoCheck) args.push('--skip-git-repo-check');
   if (opts.ephemeral) args.push('--ephemeral');
+  if (opts.forceOpenAiProvider) args.push('-c', 'model_provider="openai"');
   if (opts.model) args.push('-m', opts.model);
   if (opts.reasoningEffort) args.push('-c', `model_reasoning_effort="${opts.reasoningEffort}"`);
   if (opts.title) args.push('--title', opts.title);
@@ -313,6 +382,45 @@ export function tryParseJsonObject(text: string): Record<string, unknown> | unde
   } catch {
     return undefined;
   }
+}
+
+export function describeProgressEvent(rawLine: string): string | undefined {
+  const line = rawLine.trim();
+  if (!line.startsWith('{')) return undefined;
+  let event: unknown;
+  try {
+    event = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (!isObject(event) || typeof event.type !== 'string') return undefined;
+
+  if (event.type === 'thread.started' && typeof event.thread_id === 'string') {
+    return `Codex thread started (${event.thread_id.slice(0, 8)})`;
+  }
+  if (event.type === 'turn.started') {
+    return 'Codex turn started';
+  }
+  if (event.type === 'item.completed' && isObject(event.item) && typeof event.item.type === 'string') {
+    const itemType = event.item.type;
+    if (itemType === 'command_execution') {
+      const cmd = typeof event.item.command === 'string' ? event.item.command.trim().slice(0, 60) : 'command';
+      return `Ran: ${cmd}`;
+    }
+    if (itemType === 'file_change') {
+      return 'Updated workspace file(s)';
+    }
+    if (itemType === 'mcp_tool_call') {
+      return 'Called MCP tool';
+    }
+    if (itemType === 'agent_message') {
+      return 'Received Codex message';
+    }
+  }
+  if (event.type === 'turn.completed') {
+    return 'Codex turn completed';
+  }
+  return undefined;
 }
 
 export function parseCodexJsonl(rawStdout: string): ParsedCodexJsonl {
@@ -392,6 +500,22 @@ export function parseCodexJsonl(rawStdout: string): ParsedCodexJsonl {
   };
 }
 
+function killChildTree(child: ReturnType<typeof spawn>, signal: NodeJS.Signals): void {
+  if (process.platform !== 'win32' && child.pid) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Fallback to direct child signal if process group is already gone.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Ignore already-exited child.
+  }
+}
+
 export function runProcess(
   executable: string,
   args: string[],
@@ -400,6 +524,8 @@ export function runProcess(
     timeoutMs: number;
     stdinText?: string;
     maxOutputBytes?: number;
+    env?: NodeJS.ProcessEnv;
+    onStdoutLine?: (line: string) => void;
   },
 ): Promise<RunResult> {
   const cap = options.maxOutputBytes ?? MAX_OUTPUT_BYTES;
@@ -408,7 +534,8 @@ export function runProcess(
     const useStdin = options.stdinText !== undefined;
     const child = spawn(executable, args, {
       cwd: options.cwd,
-      env: process.env,
+      env: options.env ?? process.env,
+      detached: process.platform !== 'win32',
       windowsHide: true,
       stdio: [useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
@@ -418,6 +545,7 @@ export function runProcess(
     let truncated = false;
     let timedOut = false;
     let killTimer: NodeJS.Timeout | undefined;
+    let lineRemainder = '';
 
     const append = (current: Buffer<ArrayBufferLike>, chunk: Buffer<ArrayBufferLike>): Buffer<ArrayBufferLike> => {
       if (current.length >= cap) {
@@ -429,8 +557,19 @@ export function runProcess(
       return Buffer.concat([current, chunk.subarray(0, remaining)]);
     };
 
+    const emitLines = (chunk: Buffer<ArrayBufferLike>) => {
+      if (!options.onStdoutLine) return;
+      const text = lineRemainder + chunk.toString('utf8');
+      const lines = text.split(/\r?\n/);
+      lineRemainder = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line.trim()) options.onStdoutLine(line);
+      }
+    };
+
     child.stdout?.on('data', (chunk: Buffer<ArrayBufferLike>) => {
       stdout = append(stdout, chunk);
+      emitLines(chunk);
     });
     child.stderr?.on('data', (chunk: Buffer<ArrayBufferLike>) => {
       stderr = append(stderr, chunk);
@@ -451,10 +590,10 @@ export function runProcess(
 
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGTERM');
+      killChildTree(child, 'SIGTERM');
       killTimer = setTimeout(() => {
-        if (!child.killed) {
-          child.kill('SIGKILL');
+        if (child.exitCode === null && child.signalCode === null) {
+          killChildTree(child, 'SIGKILL');
         }
       }, 5000);
       killTimer.unref();
@@ -463,6 +602,10 @@ export function runProcess(
     child.on('close', (exitCode) => {
       clearTimeout(timeoutTimer);
       if (killTimer) clearTimeout(killTimer);
+      if (options.onStdoutLine && lineRemainder.trim()) {
+        options.onStdoutLine(lineRemainder);
+        lineRemainder = '';
+      }
       resolve({
         exitCode,
         stdout: stdout.toString('utf8'),
@@ -518,9 +661,14 @@ export function formatToolOutput(
     `sandbox=${meta.sandbox}`,
     `exit_code=${result.exitCode ?? 'null'}`,
   ];
+  if (meta.model) footerParts.push(`model=${meta.model}`);
+  if (meta.reasoningEffort) footerParts.push(`effort=${meta.reasoningEffort}`);
+  if (meta.authMode && meta.authMode !== 'inherit') footerParts.push(`auth=${meta.authMode}`);
   if (parsed.threadId) footerParts.push(`thread_id=${parsed.threadId}`);
   if (meta.worktree) footerParts.push(`worktree=true`);
   if (parsed.worktreePath) footerParts.push(`worktree_path=${parsed.worktreePath}`);
+  if (meta.readOnlyCheck) footerParts.push(`read_only=${meta.readOnlyCheck}`);
+  if (meta.boundaryCheck) footerParts.push(`boundary=${meta.boundaryCheck}`);
 
   const body = sections.filter(Boolean).join('\n\n') || '(Codex returned no output)';
   return {

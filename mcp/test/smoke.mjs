@@ -59,19 +59,29 @@ try {
     assert.notEqual(check.isError, true);
     assert.equal(check.structuredContent?.available, true);
     assert.equal(check.structuredContent?.authenticated, true);
+    assert.equal(check.structuredContent?.authMode, 'inherit');
     assert.match(check.content[0].text, /Codex CLI is available at:/);
 
-    const delegated = await client.callTool({
-      name: 'codex_delegate',
-      arguments: {
-        prompt: 'Reply with exactly: CODEX_MCP_OK. Do not run commands or inspect files.',
-        cwd: repoRoot,
-        sandbox: 'read-only',
-        timeoutSeconds: 120,
+    const progressEvents = [];
+    const delegated = await client.callTool(
+      {
+        name: 'codex_delegate',
+        arguments: {
+          prompt: 'Reply with exactly: CODEX_MCP_OK. Do not run commands or inspect files.',
+          cwd: repoRoot,
+          sandbox: 'read-only',
+          timeoutSeconds: 120,
+        },
       },
-    });
+      {
+        onprogress: (p) => progressEvents.push(p),
+      },
+    );
     assert.notEqual(delegated.isError, true);
     assert.match(delegated.content[0].text, /CODEX_MCP_OK/);
+    assert.match(delegated.content[0].text, /read_only=clean/);
+    assert.equal(delegated.structuredContent?.readOnlyViolation, false);
+    assert.ok(progressEvents.length >= 1, `Expected >=1 progress notification, got ${progressEvents.length}`);
     const threadId = delegated.structuredContent?.threadId;
     assert.equal(typeof threadId, 'string');
     assert.ok(threadId.length > 0);
